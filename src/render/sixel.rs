@@ -53,17 +53,24 @@ fn write_rle_run(writer: &mut dyn Write, count: usize, ch: u8) -> io::Result<()>
     }
 }
 
+/// Maximum physical pixel width emitted by `SixelRenderer` when upscaling to fill a terminal.
+pub const SIXEL_MAX_TARGET_WIDTH: usize = 2560;
+/// Maximum physical pixel height emitted by `SixelRenderer` when upscaling to fill a terminal.
+pub const SIXEL_MAX_TARGET_HEIGHT: usize = 1440;
+
 /// Terminal renderer using DEC Sixel Graphics (`\x1bP0;0;0q...\x1b\\`).
 #[derive(Debug, Default)]
 pub struct SixelRenderer {
     cursor_mode: CursorMode,
     inline_anchored: bool,
+    target_pixels: Option<(usize, usize)>,
     bucket_counts: Vec<u32>,
     bucket_to_reg: Vec<u16>,
     active_buckets: Vec<u16>,
     palette: Vec<Rgb>,
     pixel_regs: Vec<u8>,
     band_buf: Vec<u8>,
+    col_widths: Vec<usize>,
 }
 
 impl SixelRenderer {
@@ -78,6 +85,17 @@ impl SixelRenderer {
             cursor_mode,
             ..Self::default()
         }
+    }
+
+    /// Sets target physical pixel dimensions `(width_px, height_px)` so the Sixel stream
+    /// fills the terminal viewport via zero-overhead RLE scaling without increasing
+    /// `VirtualFramebuffer` rasterization cost. Pass `None` for 1:1 framebuffer output.
+    pub fn set_target_pixels(&mut self, target_pixels: Option<(usize, usize)>) {
+        self.target_pixels = target_pixels.map(|(w, h)| {
+            let cw = w.clamp(1, SIXEL_MAX_TARGET_WIDTH);
+            let ch = (h.clamp(6, SIXEL_MAX_TARGET_HEIGHT) / 6).max(1) * 6;
+            (cw, ch)
+        });
     }
 
     fn quantize_frame(&mut self, pixels: &[Rgb]) {
@@ -144,8 +162,9 @@ impl Renderer for SixelRenderer {
             return Ok(());
         }
 
-        let width = buffer.width;
-        let height = buffer.height;
+        let src_w = buffer.width;
+        let src_h = buffer.height;
+        let (out_w, out_h) = self.target_pixels.unwrap_or((src_w, src_h));
         self.quantize_frame(buffer.as_slice());
 
         match self.cursor_mode {
@@ -164,7 +183,7 @@ impl Renderer for SixelRenderer {
         }
 
         // P1=0 (1:1 aspect), P2=0 (fill background cleanly), P3=0 + raster attribute "1;1;W;H
-        write!(writer, "\x1bP0;0;0q\"1;1;{width};{height}")?;
+        write!(writer, "\x1bP0;0;0q\"1;1;{out_w};{out_h}")?;
 
         for (reg, &rgb) in self.palette.iter().enumerate() {
             write!(
@@ -177,19 +196,37 @@ impl Renderer for SixelRenderer {
             )?;
         }
 
-        self.band_buf.resize(width, 0);
+        // Precompute per-source-column output pixel widths so sum(col_widths) == out_w.
+        self.col_widths.clear();
+        self.col_widths.reserve(src_w);
+        for sx in 0..src_w {
+            let x0 = (sx * out_w) / src_w;
+            let x1 = ((sx + 1) * out_w) / src_w;
+            self.col_widths.push(x1.saturating_sub(x0));
+        }
+
+        self.band_buf.resize(src_w, 0);
         let mut used_flags = [false; 256];
         let mut band_regs = Vec::with_capacity(64);
-        let num_bands = height.div_ceil(6);
+        let num_bands = out_h.div_ceil(6);
 
         for band in 0..num_bands {
             let y0 = band * 6;
-            let band_h = (height - y0).min(6);
-            band_regs.clear();
+            let band_h = (out_h - y0).min(6);
+            let mut src_rows = [0usize; 6];
+            for (dy, slot) in src_rows.iter_mut().take(band_h).enumerate() {
+                *slot = (((y0 + dy) * src_h) / out_h).min(src_h - 1);
+            }
 
-            for dy in 0..band_h {
-                let row_start = (y0 + dy) * width;
-                for &reg in &self.pixel_regs[row_start..row_start + width] {
+            band_regs.clear();
+            let mut last_sy = usize::MAX;
+            for &sy in src_rows.iter().take(band_h) {
+                if sy == last_sy {
+                    continue;
+                }
+                last_sy = sy;
+                let row_start = sy * src_w;
+                for &reg in &self.pixel_regs[row_start..row_start + src_w] {
                     let idx = reg as usize;
                     if !used_flags[idx] {
                         used_flags[idx] = true;
@@ -199,35 +236,43 @@ impl Renderer for SixelRenderer {
             }
 
             for (reg_pos, &reg) in band_regs.iter().enumerate() {
-                let mut last_nonzero = 0usize;
-                for x in 0..width {
+                let mut last_nonzero_sx = 0usize;
+                for sx in 0..src_w {
                     let mut mask = 0u8;
-                    for dy in 0..band_h {
-                        if self.pixel_regs[(y0 + dy) * width + x] == reg {
+                    for (dy, &sy) in src_rows.iter().take(band_h).enumerate() {
+                        if self.pixel_regs[sy * src_w + sx] == reg {
                             mask |= 1u8 << dy;
                         }
                     }
-                    self.band_buf[x] = mask;
-                    if mask != 0 {
-                        last_nonzero = x + 1;
+                    self.band_buf[sx] = mask;
+                    if mask != 0 && self.col_widths[sx] > 0 {
+                        last_nonzero_sx = sx + 1;
                     }
                 }
 
-                if last_nonzero > 0 {
+                if last_nonzero_sx > 0 {
                     write!(writer, "#{reg}")?;
-                    let mut run_ch = b'?' + self.band_buf[0];
-                    let mut run_len = 1usize;
-                    for &mask in &self.band_buf[1..last_nonzero] {
-                        let ch = b'?' + mask;
-                        if ch == run_ch {
-                            run_len += 1;
+                    let mut run_ch: Option<u8> = None;
+                    let mut run_len = 0usize;
+                    for sx in 0..last_nonzero_sx {
+                        let w = self.col_widths[sx];
+                        if w == 0 {
+                            continue;
+                        }
+                        let ch = b'?' + self.band_buf[sx];
+                        if run_ch == Some(ch) {
+                            run_len += w;
                         } else {
-                            write_rle_run(writer, run_len, run_ch)?;
-                            run_ch = ch;
-                            run_len = 1;
+                            if let Some(prev_ch) = run_ch {
+                                write_rle_run(writer, run_len, prev_ch)?;
+                            }
+                            run_ch = Some(ch);
+                            run_len = w;
                         }
                     }
-                    write_rle_run(writer, run_len, run_ch)?;
+                    if let Some(prev_ch) = run_ch {
+                        write_rle_run(writer, run_len, prev_ch)?;
+                    }
                     if reg_pos + 1 < band_regs.len() {
                         writer.write_all(b"$")?;
                     }
@@ -306,5 +351,21 @@ mod tests {
         let s = String::from_utf8(out).expect("utf8");
         // 12 rows = 2 bands -> exactly one '-' band separator
         assert_eq!(s.matches('-').count(), 1);
+    }
+
+    #[test]
+    fn test_sixel_upscales_to_target_pixel_viewport() {
+        let mut renderer = SixelRenderer::with_cursor_mode(CursorMode::Absolute);
+        renderer.set_target_pixels(Some((1200, 600)));
+        let fb = VirtualFramebuffer::new(100, 50, Rgb::new(255, 80, 0));
+        let mut out = Vec::new();
+        renderer.render(&fb, &mut out).expect("upscaled render");
+        let s = String::from_utf8(out).expect("valid utf8");
+
+        assert!(s.starts_with("\x1b[1;1H\x1bP0;0;0q\"1;1;1200;600"));
+        assert!(s.contains("#0!1200~"));
+        // 600 rows = 100 bands -> 99 '-' separators
+        assert_eq!(s.matches('-').count(), 99);
+        assert!(s.ends_with("\x1b\\"));
     }
 }

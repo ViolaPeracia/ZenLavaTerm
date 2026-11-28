@@ -307,24 +307,40 @@ enum ActiveRenderer {
 }
 
 impl ActiveRenderer {
-    fn new(kind: &str, cursor_mode: CursorMode, cols: u16, rows: u16) -> Self {
+    fn new(
+        kind: &str,
+        cursor_mode: CursorMode,
+        cols: u16,
+        rows: u16,
+        sixel_pixels: Option<(usize, usize)>,
+    ) -> Self {
         match kind {
             "block" => Self::Block(BlockRenderer::with_cursor_mode(cursor_mode)),
             "braille" => Self::Braille(BrailleRenderer::with_cursor_mode(cursor_mode)),
             "kitty" => Self::Kitty(KittyRenderer::with_cursor_mode(cursor_mode, cols, rows)),
-            "sixel" => Self::Sixel(SixelRenderer::with_cursor_mode(cursor_mode)),
+            "sixel" => {
+                let mut sixel = SixelRenderer::with_cursor_mode(cursor_mode);
+                sixel.set_target_pixels(sixel_pixels);
+                Self::Sixel(sixel)
+            }
             _ => Self::HalfBlock(HalfBlockRenderer::with_cursor_mode(cursor_mode)),
         }
     }
 
-    fn set_viewport(&mut self, cols: u16, rows: u16) {
-        if let Self::Kitty(r) = self {
-            r.set_viewport(cols, rows);
+    fn set_viewport(&mut self, cols: u16, rows: u16, sixel_pixels: Option<(usize, usize)>) {
+        match self {
+            Self::Kitty(r) => r.set_viewport(cols, rows),
+            Self::Sixel(r) => r.set_target_pixels(sixel_pixels),
+            _ => {}
         }
     }
 
     fn is_kitty(&self) -> bool {
         matches!(self, Self::Kitty(_))
+    }
+
+    fn is_graphics(&self) -> bool {
+        matches!(self, Self::Kitty(_) | Self::Sixel(_))
     }
 
     fn render(&mut self, fb: &VirtualFramebuffer, writer: &mut dyn Write) -> std::io::Result<()> {
@@ -336,6 +352,129 @@ impl ActiveRenderer {
             Self::Sixel(r) => r.render(fb, writer),
         }
     }
+}
+
+/// Parses an XTWINOPS `CSI 14 t` response (`\x1b[4;<height>;<width>t`) into `(width_px, height_px)`.
+fn parse_csi_14t_response(buf: &[u8]) -> Option<(usize, usize)> {
+    let text = std::str::from_utf8(buf).ok()?;
+    let start = text.find("\x1b[4;")?;
+    let rest = &text[start + 4..];
+    let end = rest.find('t')?;
+    let mut parts = rest[..end].split(';');
+    let h: usize = parts.next()?.parse().ok()?;
+    let w: usize = parts.next()?.parse().ok()?;
+    if w > 0 && h > 0 {
+        Some((w, h))
+    } else {
+        None
+    }
+}
+
+/// Queries the terminal's physical pixel viewport `(width_px, height_px)` for full-viewport Sixel
+/// scaling, falling back cleanly to a standard `10x20` px/cell estimate if unsupported.
+fn resolve_sixel_target_pixels(cols: u16, rows: u16, is_fullscreen: bool) -> (usize, usize) {
+    let fallback = (
+        (cols as usize).saturating_mul(10).max(60),
+        (rows as usize).saturating_mul(20).max(24),
+    );
+    if !is_fullscreen {
+        return fallback;
+    }
+    if let Some((w, h)) = query_terminal_pixel_size() {
+        // Keep one Sixel band (6px) of bottom headroom so terminals in Sixel scrolling mode
+        // never scroll the alternate screen on the final band (bottom blends via OSC 11).
+        let safe_h = if h > 24 { h - 6 } else { h };
+        return (w, safe_h);
+    }
+    fallback
+}
+
+#[cfg(unix)]
+fn query_terminal_pixel_size() -> Option<(usize, usize)> {
+    let ws = terminal::window_size().ok()?;
+    if ws.width > 0 && ws.height > 0 {
+        Some((ws.width as usize, ws.height as usize))
+    } else {
+        None
+    }
+}
+
+#[cfg(windows)]
+fn query_terminal_pixel_size() -> Option<(usize, usize)> {
+    const STD_INPUT_HANDLE: u32 = 0xFFFF_FFF6; // (DWORD)-10
+    const ENABLE_LINE_INPUT: u32 = 0x0002;
+    const ENABLE_ECHO_INPUT: u32 = 0x0004;
+    const ENABLE_VIRTUAL_TERMINAL_INPUT: u32 = 0x0200;
+    const WAIT_OBJECT_0: u32 = 0;
+
+    extern "system" {
+        fn GetStdHandle(n_std_handle: u32) -> isize;
+        fn GetConsoleMode(h_console_handle: isize, lp_mode: *mut u32) -> i32;
+        fn SetConsoleMode(h_console_handle: isize, dw_mode: u32) -> i32;
+        fn WaitForSingleObject(h_handle: isize, dw_milliseconds: u32) -> u32;
+        fn ReadFile(
+            h_file: isize,
+            lp_buffer: *mut u8,
+            n_number_of_bytes_to_read: u32,
+            lp_number_of_bytes_read: *mut u32,
+            lp_overlapped: *mut std::ffi::c_void,
+        ) -> i32;
+    }
+
+    unsafe {
+        let h_in = GetStdHandle(STD_INPUT_HANDLE);
+        if h_in == 0 || h_in == -1 {
+            return None;
+        }
+        let mut orig_mode: u32 = 0;
+        if GetConsoleMode(h_in, &mut orig_mode) == 0 {
+            return None;
+        }
+        let vt_mode =
+            (orig_mode & !(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT)) | ENABLE_VIRTUAL_TERMINAL_INPUT;
+        let _ = SetConsoleMode(h_in, vt_mode);
+
+        let mut out = stdout();
+        let _ = out.write_all(b"\x1b[14t");
+        let _ = out.flush();
+
+        let mut resp = Vec::with_capacity(32);
+        let deadline = Instant::now() + Duration::from_millis(60);
+        while Instant::now() < deadline && resp.len() < 32 {
+            let rem_ms = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .min(50) as u32;
+            if WaitForSingleObject(h_in, rem_ms.max(1)) != WAIT_OBJECT_0 {
+                break;
+            }
+            let mut chunk = [0u8; 32];
+            let mut read: u32 = 0;
+            if ReadFile(
+                h_in,
+                chunk.as_mut_ptr(),
+                chunk.len() as u32,
+                &mut read,
+                std::ptr::null_mut(),
+            ) == 0
+                || read == 0
+            {
+                break;
+            }
+            resp.extend_from_slice(&chunk[..read as usize]);
+            if resp.contains(&b't') {
+                break;
+            }
+        }
+
+        let _ = SetConsoleMode(h_in, orig_mode);
+        parse_csi_14t_response(&resp)
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn query_terminal_pixel_size() -> Option<(usize, usize)> {
+    None
 }
 
 struct PaletteTransition {
@@ -784,9 +923,18 @@ fn run_event_loop(
         }
     };
 
-    opts.raster_opts = opts
-        .raster_opts
-        .with_aspect_ratio(RasterizeOptions::physical_aspect_ratio(cols, rows));
+    let mut sixel_pixels = if opts.renderer_type == "sixel" {
+        Some(resolve_sixel_target_pixels(cols, rows, is_fullscreen))
+    } else {
+        None
+    };
+    let effective_aspect = if let Some((pw, ph)) = sixel_pixels {
+        (pw as f32 / ph.max(1) as f32).clamp(0.35, 3.5)
+    } else {
+        RasterizeOptions::physical_aspect_ratio(cols, rows)
+    };
+
+    opts.raster_opts = opts.raster_opts.with_aspect_ratio(effective_aspect);
     apply_viewport_compact_profile(&mut sim, cols, rows, &opts);
 
     let (v_width, v_height) = framebuffer_dimensions(cols, rows, &opts.renderer_type);
@@ -798,7 +946,8 @@ fn run_event_loop(
         CursorMode::Absolute
     };
 
-    let mut renderer = ActiveRenderer::new(&opts.renderer_type, cursor_mode, cols, rows);
+    let mut renderer =
+        ActiveRenderer::new(&opts.renderer_type, cursor_mode, cols, rows, sixel_pixels);
     guard.kitty_active = renderer.is_kitty();
 
     let mut mouse_tracker = MouseTracker::new();
@@ -806,6 +955,8 @@ fn run_event_loop(
     let mut last_instant = Instant::now();
     let mut paused = false;
     let mut hud = HudState::new(opts.initial_hud_note.take());
+    let mut hud_was_visible = false;
+    let mut needs_screen_clear = false;
     let mut palette_transition: Option<PaletteTransition> = None;
     let mut screensaver_guard = opts
         .screensaver
@@ -885,10 +1036,27 @@ fn run_event_loop(
                                 }
                                 let next_name = next_renderer_name(&opts.renderer_type);
                                 opts.renderer_type = next_name.to_string();
-                                renderer = ActiveRenderer::new(next_name, cursor_mode, cols, rows);
+                                sixel_pixels = if next_name == "sixel" {
+                                    Some(resolve_sixel_target_pixels(cols, rows, is_fullscreen))
+                                } else {
+                                    None
+                                };
+                                renderer = ActiveRenderer::new(
+                                    next_name,
+                                    cursor_mode,
+                                    cols,
+                                    rows,
+                                    sixel_pixels,
+                                );
                                 guard.kitty_active = renderer.is_kitty();
+                                needs_screen_clear = is_fullscreen;
                                 let (new_w, new_h) = framebuffer_dimensions(cols, rows, next_name);
                                 fb.resize(new_w, new_h, palette.background);
+                                let aspect = if let Some((pw, ph)) = sixel_pixels {
+                                    (pw as f32 / ph.max(1) as f32).clamp(0.35, 3.5)
+                                } else {
+                                    RasterizeOptions::physical_aspect_ratio(cols, rows)
+                                };
                                 opts.raster_opts = RasterizeOptions::for_renderer(
                                     next_name,
                                     opts.raster_opts.threshold,
@@ -896,9 +1064,7 @@ fn run_event_loop(
                                     opts.glow_requested,
                                     opts.raster_opts.molten_pool,
                                 )
-                                .with_aspect_ratio(RasterizeOptions::physical_aspect_ratio(
-                                    cols, rows,
-                                ));
+                                .with_aspect_ratio(aspect);
                                 hud.trigger(format!("Renderer: {next_name}"));
                             }
                             Action::ToggleGlow => {
@@ -968,13 +1134,24 @@ fn run_event_loop(
                                 target_height.min(new_rows)
                             }
                         };
-                        renderer.set_viewport(cols, rows);
+                        sixel_pixels = if opts.renderer_type == "sixel" {
+                            Some(resolve_sixel_target_pixels(cols, rows, is_fullscreen))
+                        } else {
+                            None
+                        };
+                        renderer.set_viewport(cols, rows, sixel_pixels);
+                        if is_fullscreen && renderer.is_graphics() {
+                            needs_screen_clear = true;
+                        }
                         let (new_w, new_h) =
                             framebuffer_dimensions(cols, rows, &opts.renderer_type);
                         fb.resize(new_w, new_h, palette.background);
-                        opts.raster_opts = opts
-                            .raster_opts
-                            .with_aspect_ratio(RasterizeOptions::physical_aspect_ratio(cols, rows));
+                        let aspect = if let Some((pw, ph)) = sixel_pixels {
+                            (pw as f32 / ph.max(1) as f32).clamp(0.35, 3.5)
+                        } else {
+                            RasterizeOptions::physical_aspect_ratio(cols, rows)
+                        };
+                        opts.raster_opts = opts.raster_opts.with_aspect_ratio(aspect);
                         apply_viewport_compact_profile(&mut sim, cols, rows, &opts);
                         mouse_tracker.reset();
                     }
@@ -1026,14 +1203,27 @@ fn run_event_loop(
 
             rasterize_simulation(&sim, &mut fb, &palette, &opts.raster_opts);
 
+            let hud_alpha = hud.current_alpha(now);
+
             // Wrap lava frame + HUD overlay in Synchronized Output (DEC 2026) so the terminal
             // presents both in a single atomic swap with zero HUD strobe/flicker.
             out.write_all(b"\x1b[?2026h")?;
+            if needs_screen_clear {
+                out.write_all(b"\x1b[0m\x1b[2J")?;
+                needs_screen_clear = false;
+            } else if hud_was_visible
+                && hud_alpha <= 0.01
+                && renderer.is_graphics()
+                && is_fullscreen
+            {
+                // Graphics renderers do not overwrite character cells outside/above their image
+                // layer, so explicitly clear rows 1..=3 when the fading HUD disappears.
+                out.write_all(b"\x1b[0m\x1b[1;1H\x1b[K\x1b[2;1H\x1b[K\x1b[3;1H\x1b[K")?;
+            }
             renderer
                 .render(&fb, &mut out)
                 .map_err(|e| LavaError::Render(e.to_string()))?;
 
-            let hud_alpha = hud.current_alpha(now);
             render_status_overlay(
                 &mut out,
                 &fb,
@@ -1048,6 +1238,7 @@ fn run_event_loop(
                 &opts,
                 active_audio_source,
             )?;
+            hud_was_visible = hud_alpha > 0.01;
 
             out.write_all(b"\x1b[?2026l")?;
             out.flush()?;
@@ -1500,5 +1691,19 @@ mod tests {
             10,
             after
         ));
+    }
+
+    #[test]
+    fn test_parse_csi_14t_response() {
+        assert_eq!(
+            parse_csi_14t_response(b"\x1b[4;720;1280t"),
+            Some((1280, 720))
+        );
+        assert_eq!(
+            parse_csi_14t_response(b"junk\x1b[4;1080;1920tmore"),
+            Some((1920, 1080))
+        );
+        assert_eq!(parse_csi_14t_response(b"\x1b[4;0;1280t"), None);
+        assert_eq!(parse_csi_14t_response(b"invalid"), None);
     }
 }

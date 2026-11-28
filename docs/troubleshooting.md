@@ -81,8 +81,8 @@ lavaterm --renderer block
 
 High-resolution graphics renderers require terminal support for their protocol:
 
-- `-r kitty` requires a Kitty Graphics Protocol terminal (**Kitty**, **Ghostty**, or **WezTerm**).
-- `-r sixel` requires a DEC Sixel-capable terminal (**Windows Terminal**, **WezTerm**, **Foot**, **Konsole**, **iTerm2**, or **XTerm**).
+- `-r kitty` requires a Kitty Graphics Protocol terminal (**Kitty**, **Ghostty**, or **WezTerm** on Linux/macOS or via WezTerm SSH domain). Note that **Windows Terminal** does not implement the Kitty Graphics Protocol, and local Windows shells under WezTerm pass through Windows ConPTY which strips Kitty APC and Sixel DCS sequences.
+- `-r sixel` requires a DEC Sixel-capable terminal (**Windows Terminal v1.22+**, **WezTerm** on Linux/macOS/SSH, **Foot**, **Konsole**, **iTerm2**, or **XTerm**).
 
 If your current terminal does not support the selected graphics protocol (or `tmux` is not configured with passthrough), press `Ctrl+o` during a session or pass `-r halfblock` to return to universal Unicode TrueColor rendering.
 
