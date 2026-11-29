@@ -10,7 +10,7 @@ Four checks are required on `main`:
 
 1. `Code Quality & Linting (Ubuntu x86_64)`: Runs `cargo fmt --check` and `cargo clippy --all-targets --all-features -- -D warnings`.
 2. `Test Suite (Linux x86_64 glibc)`: Runs `cargo test`, `cargo bench --no-run`, and `python3 scripts/smoke_test.py` against the debug binary.
-3. `Representative Platform (Windows x86_64 (MSVC))`: Runs `cargo test` and `scripts/smoke_test_windows.ps1` (25 smoke test cases).
+3. `Representative Platform (Windows x86_64 (MSVC))`: Runs `cargo test` and `scripts/smoke_test_windows.ps1` (28 smoke test cases).
 4. `Security Vulnerability Audit`: Runs `cargo audit` using a prebuilt binary installed via `taiki-e/install-action`.
 
 CI also runs `Representative Platform (macOS arm64 (Apple Silicon))` (`cargo test`, headless smoke check, Intel cross-target check) and `MSRV Check (Rust 1.86)` (`cargo check --all-targets`).
@@ -42,7 +42,7 @@ When a valid release tag is pushed, `release.yml` builds and publishes:
 
 Each platform job writes a `.sha256` sidecar file. In `package.yml`, Linux packages are verified end-to-end with `scripts/smoke_test.py --require-packages` (including extracted DEB and AppImage PTY runs) and Windows MSI installers are tested with silent `msiexec /i` install, execution, and `/x` uninstall checks. The release job verifies every artifact against its sidecar, generates a combined `SHA256SUMS.txt`, enforces SLSA build provenance via `actions/attest-build-provenance`, updates Homebrew and AUR manifests, and publishes the GitHub Release with `softprops/action-gh-release` (`v3.0.4`).
 
-> **Note**: macOS-specific runtime/packaging follow-ups (CoreAudio minimum version alignment, battery telemetry, and Finder launch verification) are tracked separately and deferred from `v2.0.0`.
+> **Note**: macOS-specific runtime/packaging follow-ups (CoreAudio minimum version alignment, battery telemetry, and Finder launch verification) are tracked separately in issue [#101](https://github.com/ViolaPeracia/ZenLavaTerm/issues/101).
 
 ## Release checklist
 

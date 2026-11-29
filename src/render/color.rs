@@ -95,6 +95,16 @@ impl Default for ColorPalette {
 }
 
 impl ColorPalette {
+    /// Linearly interpolates all 4 gradient anchors toward `target` by factor `t` in `[0.0, 1.0]`.
+    pub fn lerp(&self, target: &Self, t: f32) -> Self {
+        Self {
+            bottom: Rgb::lerp(self.bottom, target.bottom, t),
+            middle: Rgb::lerp(self.middle, target.middle, t),
+            top: Rgb::lerp(self.top, target.top, t),
+            background: Rgb::lerp(self.background, target.background, t),
+        }
+    }
+
     /// Interpolates the 3-stop thermal ramp (`top -> middle -> bottom`).
     #[inline]
     fn sample_thermal_color(&self, temp: f32) -> Rgb {
@@ -213,8 +223,22 @@ impl ColorPalette {
         }
 
         let base_color = self.sample_thermal_color(temp);
-        let edge_factor = ((field_intensity - threshold) / 0.3).clamp(0.0, 1.0);
-        Rgb::lerp(Rgb::new(255, 255, 255), base_color, 0.4 + 0.6 * edge_factor)
+        let depth = ((field_intensity - threshold) / (threshold * 1.4)).clamp(0.0, 1.0);
+        let shaded = if depth < 0.28 {
+            let rim_t = (1.0 - depth / 0.28) * 0.22;
+            Rgb::lerp(base_color, self.background, rim_t)
+        } else {
+            base_color
+        };
+
+        let core_norm = ((depth - 0.15) / 0.85).clamp(0.0, 1.0);
+        if core_norm <= 0.0 {
+            return shaded;
+        }
+        let core_strength = (core_norm * core_norm * 0.42).clamp(0.0, 0.65);
+        let hot_tint = Rgb::lerp(base_color, self.bottom, 0.28);
+        let hot_core = Rgb::lerp(hot_tint, Rgb::new(255, 255, 255), 0.36);
+        Rgb::lerp(shaded, hot_core, core_strength)
     }
 
     /// Samples the gradient based on normalized temperature and field intensity using smooth linear interpolation.
@@ -297,6 +321,39 @@ mod tests {
             luma(core) > luma(rim),
             "Inner lava core ({core:?}) must glow brighter than outer rim ({rim:?})"
         );
+
+        // Glow-off mode must also avoid an inverted bright white outline around blobs
+        let no_glow_rim = palette.sample_lava_surface(0.7, 1.02, 1.0, 0.4, true, false, 0.0);
+        let no_glow_core = palette.sample_lava_surface(0.7, 2.6, 1.0, 0.4, true, false, 0.0);
+        assert!(
+            luma(no_glow_core) > luma(no_glow_rim),
+            "Glow-off core ({no_glow_core:?}) must be brighter than outer rim ({no_glow_rim:?})"
+        );
+    }
+
+    #[test]
+    fn test_palette_lerp_endpoints_and_midpoint() {
+        let a = ColorPalette {
+            bottom: Rgb::new(0, 0, 0),
+            middle: Rgb::new(100, 0, 0),
+            top: Rgb::new(0, 100, 0),
+            background: Rgb::new(0, 0, 100),
+        };
+        let b = ColorPalette {
+            bottom: Rgb::new(200, 100, 50),
+            middle: Rgb::new(200, 100, 0),
+            top: Rgb::new(0, 200, 100),
+            background: Rgb::new(100, 0, 200),
+        };
+        assert_eq!(a.lerp(&b, 0.0), a);
+        assert_eq!(a.lerp(&b, -1.0), a);
+        assert_eq!(a.lerp(&b, 1.0), b);
+        assert_eq!(a.lerp(&b, 2.5), b);
+        let mid = a.lerp(&b, 0.5);
+        assert_eq!(mid.bottom, Rgb::new(100, 50, 25));
+        assert_eq!(mid.middle, Rgb::new(150, 50, 0));
+        assert_eq!(mid.top, Rgb::new(0, 150, 50));
+        assert_eq!(mid.background, Rgb::new(50, 0, 150));
     }
 
     #[test]
