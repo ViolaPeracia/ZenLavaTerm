@@ -355,6 +355,7 @@ impl ActiveRenderer {
 }
 
 /// Parses an XTWINOPS `CSI 14 t` response (`\x1b[4;<height>;<width>t`) into `(width_px, height_px)`.
+#[cfg(any(windows, test))]
 fn parse_csi_14t_response(buf: &[u8]) -> Option<(usize, usize)> {
     let text = std::str::from_utf8(buf).ok()?;
     let start = text.find("\x1b[4;")?;
