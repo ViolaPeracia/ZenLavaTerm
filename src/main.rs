@@ -5,7 +5,7 @@ use crossterm::{
     cursor,
     event::{
         self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
-        MouseEventKind,
+        MouseEvent, MouseEventKind,
     },
     execute,
     terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
@@ -701,8 +701,14 @@ fn render_status_overlay(
                 }
                 for (c_off, &ch) in chars.iter().enumerate() {
                     let cell_col = (start_col - 1) + c_off;
-                    let under =
-                        sample_under_cell(fb, cell_col, r_idx, cols, rows, palette.background);
+                    // On 1-bit braille, character cell backgrounds are always `palette.background`
+                    // (only the foreground dots are colored), so blending toward foreground lava
+                    // pixels would paint solid blocky rectangles over the Braille dots while fading.
+                    let under = if opts.renderer_type == "braille" {
+                        palette.background
+                    } else {
+                        sample_under_cell(fb, cell_col, r_idx, cols, rows, palette.background)
+                    };
                     let is_border = matches!(ch, '╭' | '╮' | '╰' | '╯' | '─' | '│');
                     let fg_target = if is_border {
                         border_target
@@ -837,6 +843,19 @@ fn run_headless(
     Ok(())
 }
 
+fn translate_inline_mouse(
+    mut event: MouseEvent,
+    inline_top_row: u16,
+    rows: u16,
+) -> Option<MouseEvent> {
+    if event.row >= inline_top_row && event.row < inline_top_row.saturating_add(rows) {
+        event.row -= inline_top_row;
+        Some(event)
+    } else {
+        None
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InteractiveMode {
     Fullscreen,
@@ -958,6 +977,15 @@ fn run_event_loop(
     let mut hud = HudState::new(opts.initial_hud_note.take());
     let mut hud_was_visible = false;
     let mut needs_screen_clear = false;
+    let mut inline_top_row = if is_fullscreen {
+        0
+    } else {
+        cursor::position()
+            .map(|(_, r)| r)
+            .unwrap_or(0)
+            .min(term_rows.saturating_sub(rows))
+    };
+    let mut inline_anchor_synced = is_fullscreen;
     let mut palette_transition: Option<PaletteTransition> = None;
     let mut screensaver_guard = opts
         .screensaver
@@ -1117,14 +1145,21 @@ fn run_event_loop(
                             }
                             continue;
                         }
-                        if let Some(interaction) = mouse_tracker.handle_event(
-                            mouse_event,
-                            cols,
-                            rows,
-                            opts.shockwave_force,
-                            opts.stir_force,
-                        ) {
-                            sim.apply_interaction(&interaction);
+                        let mapped_mouse = if is_fullscreen {
+                            Some(mouse_event)
+                        } else {
+                            translate_inline_mouse(mouse_event, inline_top_row, rows)
+                        };
+                        if let Some(ev) = mapped_mouse {
+                            if let Some(interaction) = mouse_tracker.handle_event(
+                                ev,
+                                cols,
+                                rows,
+                                opts.shockwave_force,
+                                opts.stir_force,
+                            ) {
+                                sim.apply_interaction(&interaction);
+                            }
                         }
                     }
                     Event::Resize(new_cols, new_rows) if fixed_dim.is_none() => {
@@ -1154,6 +1189,10 @@ fn run_event_loop(
                         };
                         opts.raster_opts = opts.raster_opts.with_aspect_ratio(aspect);
                         apply_viewport_compact_profile(&mut sim, cols, rows, &opts);
+                        if !is_fullscreen {
+                            inline_top_row = inline_top_row.min(new_rows.saturating_sub(rows));
+                            inline_anchor_synced = false;
+                        }
                         mouse_tracker.reset();
                     }
                     _ => {}
@@ -1212,14 +1251,19 @@ fn run_event_loop(
             if needs_screen_clear {
                 out.write_all(b"\x1b[0m\x1b[2J")?;
                 needs_screen_clear = false;
-            } else if hud_was_visible
-                && hud_alpha <= 0.01
-                && renderer.is_graphics()
-                && is_fullscreen
-            {
+            } else if (hud_alpha > 0.01 || hud_was_visible) && renderer.is_graphics() {
                 // Graphics renderers do not overwrite character cells outside/above their image
-                // layer, so explicitly clear rows 1..=3 when the fading HUD disappears.
-                out.write_all(b"\x1b[0m\x1b[1;1H\x1b[K\x1b[2;1H\x1b[K\x1b[3;1H\x1b[K")?;
+                // layer, so clear rows 1..=3 whenever the HUD is active or disappearing to prevent
+                // stale trailing borders when messages shrink or fade out.
+                if is_fullscreen {
+                    out.write_all(b"\x1b[0m\x1b[1;1H\x1b[K\x1b[2;1H\x1b[K\x1b[3;1H\x1b[K")?;
+                } else if rows >= 3 {
+                    out.write_all(b"\x1b7")?;
+                    if rows > 1 {
+                        write!(out, "\x1b[{}A", rows - 1)?;
+                    }
+                    out.write_all(b"\r\x1b[0m\x1b[K\r\n\x1b[K\r\n\x1b[K\x1b8")?;
+                }
             }
             renderer
                 .render(&fb, &mut out)
@@ -1243,6 +1287,13 @@ fn run_event_loop(
 
             out.write_all(b"\x1b[?2026l")?;
             out.flush()?;
+
+            if !inline_anchor_synced {
+                if let Ok((_, cur_row)) = cursor::position() {
+                    inline_top_row = cur_row.saturating_sub(rows.saturating_sub(1));
+                }
+                inline_anchor_synced = true;
+            }
 
             let elapsed = now.elapsed();
             if elapsed < target_frame_duration {
@@ -1706,5 +1757,21 @@ mod tests {
         );
         assert_eq!(parse_csi_14t_response(b"\x1b[4;0;1280t"), None);
         assert_eq!(parse_csi_14t_response(b"invalid"), None);
+    }
+
+    #[test]
+    fn test_translate_inline_mouse_maps_relative_row_and_rejects_outside() {
+        let mk = |row| MouseEvent {
+            kind: MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: 10,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+        // Inline region occupies rows 20..32 (height 12)
+        assert!(translate_inline_mouse(mk(19), 20, 12).is_none());
+        assert_eq!(translate_inline_mouse(mk(20), 20, 12).unwrap().row, 0);
+        assert_eq!(translate_inline_mouse(mk(26), 20, 12).unwrap().row, 6);
+        assert_eq!(translate_inline_mouse(mk(31), 20, 12).unwrap().row, 11);
+        assert!(translate_inline_mouse(mk(32), 20, 12).is_none());
     }
 }

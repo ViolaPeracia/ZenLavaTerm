@@ -223,8 +223,22 @@ impl ColorPalette {
         }
 
         let base_color = self.sample_thermal_color(temp);
-        let edge_factor = ((field_intensity - threshold) / 0.3).clamp(0.0, 1.0);
-        Rgb::lerp(Rgb::new(255, 255, 255), base_color, 0.4 + 0.6 * edge_factor)
+        let depth = ((field_intensity - threshold) / (threshold * 1.4)).clamp(0.0, 1.0);
+        let shaded = if depth < 0.28 {
+            let rim_t = (1.0 - depth / 0.28) * 0.22;
+            Rgb::lerp(base_color, self.background, rim_t)
+        } else {
+            base_color
+        };
+
+        let core_norm = ((depth - 0.15) / 0.85).clamp(0.0, 1.0);
+        if core_norm <= 0.0 {
+            return shaded;
+        }
+        let core_strength = (core_norm * core_norm * 0.42).clamp(0.0, 0.65);
+        let hot_tint = Rgb::lerp(base_color, self.bottom, 0.28);
+        let hot_core = Rgb::lerp(hot_tint, Rgb::new(255, 255, 255), 0.36);
+        Rgb::lerp(shaded, hot_core, core_strength)
     }
 
     /// Samples the gradient based on normalized temperature and field intensity using smooth linear interpolation.
@@ -306,6 +320,14 @@ mod tests {
         assert!(
             luma(core) > luma(rim),
             "Inner lava core ({core:?}) must glow brighter than outer rim ({rim:?})"
+        );
+
+        // Glow-off mode must also avoid an inverted bright white outline around blobs
+        let no_glow_rim = palette.sample_lava_surface(0.7, 1.02, 1.0, 0.4, true, false, 0.0);
+        let no_glow_core = palette.sample_lava_surface(0.7, 2.6, 1.0, 0.4, true, false, 0.0);
+        assert!(
+            luma(no_glow_core) > luma(no_glow_rim),
+            "Glow-off core ({no_glow_core:?}) must be brighter than outer rim ({no_glow_rim:?})"
         );
     }
 
