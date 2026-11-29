@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [2.1.0] - 2026-11-28 — Kitty & Sixel High-Res Renderers, Live Controls & Screensaver
+## [2.1.0] - 2026-11-29 — Kitty & Sixel High-Res Renderers, Live Controls & Screensaver
 
 ### Added
 - **Kitty Graphics Protocol renderer (`-r kitty`)**: Zero-dependency 24-bit RGB APC renderer (`src/render/kitty.rs`) with built-in Base64 chunking (`4096` B), in-place image replacement (`i=1, p=1`), `z=-1` background placement so the top-left fading HUD renders cleanly on top, and automatic image cleanup via `TerminalGuard` and renderer switches.
@@ -25,6 +25,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Setup wizard & snapshot support**: Extended `src/config/schema.rs`, `src/config/wizard.rs`, and `src/widget/snapshot.rs` to validate, select, and snapshot `kitty` and `sixel` renderers alongside `halfblock`, `block`, and `braille`.
 - **Proportional HUD background sampling**: Updated `sample_under_cell` in `src/main.rs` to sample proportionally across arbitrary framebuffer scales so HUD alpha blending stays accurate on supersampled `kitty` and `sixel` viewports.
 - **Community doc cleanup**: Removed unused template `CODE_OF_CONDUCT.md` and stale `SECURITY.md`.
+
+### Fixed
+- **Full-viewport Sixel scaling**: Queried real terminal pixel dimensions (`CSI 14 t` on Windows Terminal, `terminal::window_size()` on Unix, `10x20` px/cell fallback) and upscaled directly inside `SixelRenderer`'s source-domain RLE encoder (with 6px bottom headroom) so Sixel fills the entire window smoothly without increasing rasterization cost.
+- **Clean HUD clearing on graphics renderers (`kitty`, `sixel`)**: Cleared HUD rows `1..=3` inside Synchronized Output whenever the HUD is active or disappearing so shorter theme/status messages never leave trailing border artifacts on top of graphics layers.
+- **Eye-friendly glow-off shading**: Replaced the legacy inverted bright-white outline in `ColorPalette::sample_lava_stepped` with theme-faithful curved volumetric shading (deep rim, warm core) while keeping sub-threshold pixels strictly `palette.background` for 1-bit `braille`.
+- **Braille HUD fade artifacts**: Blended HUD background cells toward `palette.background` on `braille` so fading out no longer leaves solid colored block bars over Braille dots.
+- **Inline mouse interaction mapping**: Synced `inline_top_row` from cursor position and translated `--inline` mouse events relative to the inline viewport while ignoring clicks outside it.
 
 ## [2.0.0] - 2026-11-28 — Volumetric Visual Overhaul, Interactive Setup, Real-World Audio & Audit Hardening
 
