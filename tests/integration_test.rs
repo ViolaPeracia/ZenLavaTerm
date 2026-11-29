@@ -1332,4 +1332,21 @@ fn test_v210_kitty_sixel_cli_snapshots_and_screensaver_conflicts() {
         String::from_utf8_lossy(&conflict_out.stderr).contains("--screensaver"),
         "expected screensaver conflict message"
     );
+
+    let widget_conflict = Command::new(bin)
+        .args([
+            "--screensaver",
+            "--widget",
+            "--width",
+            "40",
+            "--height",
+            "10",
+        ])
+        .output()
+        .expect("run screensaver widget conflict");
+    assert!(!widget_conflict.status.success());
+    assert!(
+        String::from_utf8_lossy(&widget_conflict.stderr).contains("--screensaver"),
+        "expected screensaver widget/dimension conflict message"
+    );
 }

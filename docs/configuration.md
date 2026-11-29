@@ -117,7 +117,7 @@ Run `lavaterm --help` for the live flag summary from the installed binary. Note 
 | `--no-ripple` | | Disable keyboard ripples on character keypresses. |
 | `--shockwave-force` | `<FORCE>` | Multiplier for mouse click shockwave force (default `1.0`). |
 | `--stir-force` | `<FORCE>` | Multiplier for mouse drag stirring force (default `1.0`). |
-| `--screensaver` | | Run as a fullscreen screensaver that exits cleanly on any keypress or mouse activity (conflicts with `--snapshot`, `--headless`, and `--inline`). |
+| `--screensaver` | | Run as a fullscreen screensaver that exits cleanly on any keypress or mouse activity (conflicts with `--snapshot`, `--headless`, `--inline`, `--widget`, `--width`, and `--height`). |
 | `--headless` | | Run simulation without taking over the TTY (for testing or CI). |
 | `--frames` | `<FRAMES>` | Number of frames to step in headless mode (default `60`). |
 | `-h`, `--help` | | Print help information. |

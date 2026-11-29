@@ -53,10 +53,10 @@ fn write_rle_run(writer: &mut dyn Write, count: usize, ch: u8) -> io::Result<()>
     }
 }
 
-/// Maximum physical pixel width emitted by `SixelRenderer` when upscaling to fill a terminal.
-pub const SIXEL_MAX_TARGET_WIDTH: usize = 2560;
-/// Maximum physical pixel height emitted by `SixelRenderer` when upscaling to fill a terminal.
-pub const SIXEL_MAX_TARGET_HEIGHT: usize = 1440;
+/// Maximum physical pixel width emitted by `SixelRenderer` when upscaling to fill a terminal (4K UHD cap).
+pub const SIXEL_MAX_TARGET_WIDTH: usize = 3840;
+/// Maximum physical pixel height emitted by `SixelRenderer` when upscaling to fill a terminal (4K UHD cap).
+pub const SIXEL_MAX_TARGET_HEIGHT: usize = 2160;
 
 /// Terminal renderer using DEC Sixel Graphics (`\x1bP0;0;0q...\x1b\\`).
 #[derive(Debug, Default)]

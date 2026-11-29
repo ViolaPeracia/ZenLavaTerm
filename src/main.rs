@@ -843,6 +843,14 @@ fn run_headless(
     Ok(())
 }
 
+fn effective_aspect_ratio(cols: u16, rows: u16, sixel_pixels: Option<(usize, usize)>) -> f32 {
+    if let Some((pw, ph)) = sixel_pixels {
+        (pw as f32 / ph.max(1) as f32).clamp(0.35, 3.5)
+    } else {
+        RasterizeOptions::physical_aspect_ratio(cols, rows)
+    }
+}
+
 fn translate_inline_mouse(
     mut event: MouseEvent,
     inline_top_row: u16,
@@ -948,11 +956,7 @@ fn run_event_loop(
     } else {
         None
     };
-    let effective_aspect = if let Some((pw, ph)) = sixel_pixels {
-        (pw as f32 / ph.max(1) as f32).clamp(0.35, 3.5)
-    } else {
-        RasterizeOptions::physical_aspect_ratio(cols, rows)
-    };
+    let effective_aspect = effective_aspect_ratio(cols, rows, sixel_pixels);
 
     opts.raster_opts = opts.raster_opts.with_aspect_ratio(effective_aspect);
     apply_viewport_compact_profile(&mut sim, cols, rows, &opts);
@@ -1081,11 +1085,7 @@ fn run_event_loop(
                                 needs_screen_clear = is_fullscreen;
                                 let (new_w, new_h) = framebuffer_dimensions(cols, rows, next_name);
                                 fb.resize(new_w, new_h, palette.background);
-                                let aspect = if let Some((pw, ph)) = sixel_pixels {
-                                    (pw as f32 / ph.max(1) as f32).clamp(0.35, 3.5)
-                                } else {
-                                    RasterizeOptions::physical_aspect_ratio(cols, rows)
-                                };
+                                let aspect = effective_aspect_ratio(cols, rows, sixel_pixels);
                                 opts.raster_opts = RasterizeOptions::for_renderer(
                                     next_name,
                                     opts.raster_opts.threshold,
@@ -1098,16 +1098,17 @@ fn run_event_loop(
                             }
                             Action::ToggleGlow => {
                                 opts.glow_requested = !opts.glow_requested;
-                                opts.raster_opts = RasterizeOptions::for_renderer(
-                                    &opts.renderer_type,
-                                    opts.raster_opts.threshold,
-                                    opts.raster_opts.gradient,
-                                    opts.glow_requested,
-                                    opts.raster_opts.molten_pool,
-                                )
-                                .with_aspect_ratio(RasterizeOptions::physical_aspect_ratio(
-                                    cols, rows,
-                                ));
+                                opts.raster_opts =
+                                    RasterizeOptions::for_renderer(
+                                        &opts.renderer_type,
+                                        opts.raster_opts.threshold,
+                                        opts.raster_opts.gradient,
+                                        opts.glow_requested,
+                                        opts.raster_opts.molten_pool,
+                                    )
+                                    .with_aspect_ratio(
+                                        effective_aspect_ratio(cols, rows, sixel_pixels),
+                                    );
                                 if opts.renderer_type == "braille" && opts.glow_requested {
                                     hud.trigger("Glow queued (off on 1-bit braille)");
                                 } else {
@@ -1182,11 +1183,7 @@ fn run_event_loop(
                         let (new_w, new_h) =
                             framebuffer_dimensions(cols, rows, &opts.renderer_type);
                         fb.resize(new_w, new_h, palette.background);
-                        let aspect = if let Some((pw, ph)) = sixel_pixels {
-                            (pw as f32 / ph.max(1) as f32).clamp(0.35, 3.5)
-                        } else {
-                            RasterizeOptions::physical_aspect_ratio(cols, rows)
-                        };
+                        let aspect = effective_aspect_ratio(cols, rows, sixel_pixels);
                         opts.raster_opts = opts.raster_opts.with_aspect_ratio(aspect);
                         apply_viewport_compact_profile(&mut sim, cols, rows, &opts);
                         if !is_fullscreen {
@@ -1323,9 +1320,16 @@ fn main() -> std::process::ExitCode {
         );
         return std::process::ExitCode::FAILURE;
     }
-    if cli.screensaver && (cli.snapshot || cli.headless || cli.inline) {
+    if cli.screensaver
+        && (cli.snapshot
+            || cli.headless
+            || cli.inline
+            || cli.widget
+            || cli.width.is_some()
+            || cli.height.is_some())
+    {
         eprintln!(
-            "Configuration/Policy error: Conflict: --screensaver cannot be combined with --snapshot, --headless, or --inline"
+            "Configuration/Policy error: Conflict: --screensaver requires fullscreen and cannot be combined with --snapshot, --headless, --inline, --widget, --width, or --height"
         );
         return std::process::ExitCode::FAILURE;
     }
